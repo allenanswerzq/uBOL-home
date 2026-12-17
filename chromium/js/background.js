@@ -774,7 +774,7 @@ async function startSession() {
     if ( shouldInject || stockUpdated ) {
         deferredTasks.add('registerContentScripts');
     }
-    if ( importedUpdated ) {
+    if ( importedUpdated || isNewVersion ) {
         await updateCompiledFilters();
         deferredTasks.add('registerUserScripts');
         deferredTasks.add('updateUserRules');
