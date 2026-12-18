@@ -43,6 +43,11 @@ import { safeSelf } from './safe-self.js';
  *
  * @param [varargs...]
  * Optional key-value pairs:
+ * - `maxLifetime`: positive integer milliseconds before each spawned worker is
+ *   automatically terminated (default `0`, unlimited).
+ * - `maxTotal`: positive integer total real workers allowed over the lifetime
+ *   of the frame (default `0`, unlimited). Subsequent spawns follow `overflow`
+ *   (falling back to `'drop'` for `'replace'`).
  * - `clampConcurrency`: `'1'` (default) clamps `navigator.hardwareConcurrency`
  *   to `Math.max(1, maxWorkers)`; `'0'` leaves it untouched.
  * - `terminateOnHidden`: `'1'` (default) terminates active workers when
@@ -56,7 +61,7 @@ import { safeSelf } from './safe-self.js';
  *   - `'throw'`: throw a `DOMException` (`QuotaExceededError`).
  *
  * @usage
- * example.com##+js(limit-workers, 1, /challenge\/pow/i, terminateOnHidden, 1)
+ * example.com##+js(limit-workers, 1, /challenge\/pow/i, terminateOnHidden, 1, maxLifetime, 3000)
  *
  * */
 
@@ -101,8 +106,15 @@ export function limitWorkers(
         }
         return fallback;
     };
+    const parseNonNegInt = (value, fallback) => {
+        if ( value === undefined ) { return fallback; }
+        const n = typeof value === 'number' ? value : parseInt(value, 10);
+        return Number.isFinite(n) && n >= 0 ? safe.Math_floor(n) : fallback;
+    };
     const clampConcurrency = parseBool(extraArgs.clampConcurrency, true);
     const terminateOnHidden = parseBool(extraArgs.terminateOnHidden, true);
+    const maxLifetime = parseNonNegInt(extraArgs.maxLifetime, 0);
+    const maxTotal = parseNonNegInt(extraArgs.maxTotal, 0);
     const overflow = extraArgs.overflow === 'replace' || extraArgs.overflow === 'throw'
         ? extraArgs.overflow
         : 'drop';
@@ -148,13 +160,24 @@ export function limitWorkers(
     const NativeWorker = self.Worker;
     const NativeEventTarget = self.EventTarget;
     const NativeWeakRef = typeof self.WeakRef === 'function' ? self.WeakRef : null;
+    const inertWorkers = typeof self.WeakSet === 'function' ? new self.WeakSet() : null;
+    const nativePostMessage = NativeWorker.prototype.postMessage;
     const nativeTerminate = NativeWorker.prototype.terminate;
     const active = new Map();
+    let spawnedTotal = 0;
+
+    const clearEntryTimer = entry => {
+        if ( entry && entry.timer !== undefined ) {
+            self.clearTimeout(entry.timer);
+            entry.timer = undefined;
+        }
+    };
 
     const pruneDead = ( ) => {
         if ( NativeWeakRef === null ) { return; }
-        for ( const [ id, ref ] of safe.Array_from(active.entries()) ) {
-            if ( ref.deref() === undefined ) {
+        for ( const [ id, entry ] of safe.Array_from(active.entries()) ) {
+            if ( entry.ref.deref() === undefined ) {
+                clearEntryTimer(entry);
                 active.delete(id);
             }
         }
@@ -162,8 +185,9 @@ export function limitWorkers(
 
     const untrackWorker = worker => {
         for ( const [ id, entry ] of safe.Array_from(active.entries()) ) {
-            const target = NativeWeakRef ? entry.deref() : entry;
+            const target = NativeWeakRef ? entry.ref.deref() : entry.ref;
             if ( target === undefined || target === worker ) {
+                clearEntryTimer(entry);
                 active.delete(id);
             }
         }
@@ -173,8 +197,9 @@ export function limitWorkers(
         if ( active.size === 0 ) { return; }
         let count = 0;
         for ( const [ id, entry ] of safe.Array_from(active.entries()) ) {
+            clearEntryTimer(entry);
             active.delete(id);
-            const worker = NativeWeakRef ? entry.deref() : entry;
+            const worker = NativeWeakRef ? entry.ref.deref() : entry.ref;
             if ( worker === undefined ) { continue; }
             try {
                 Reflect.apply(nativeTerminate, worker, []);
@@ -204,12 +229,27 @@ export function limitWorkers(
         stub.onerror = null;
         stub.postMessage = function postMessage() {};
         stub.terminate = function terminate() {};
+        if ( inertWorkers !== null ) {
+            inertWorkers.add(stub);
+        }
         return stub;
     };
+
+    if ( typeof nativePostMessage === 'function' && inertWorkers !== null ) {
+        const proxiedPostMessage = new Proxy(nativePostMessage, {
+            apply(target, thisArg, args) {
+                if ( inertWorkers.has(thisArg) ) { return; }
+                return Reflect.apply(target, thisArg, args);
+            },
+        });
+        proxyToStringFn(proxiedPostMessage, nativePostMessage);
+        NativeWorker.prototype.postMessage = proxiedPostMessage;
+    }
 
     if ( typeof nativeTerminate === 'function' ) {
         const proxiedTerminate = new Proxy(nativeTerminate, {
             apply(target, thisArg, args) {
+                if ( inertWorkers !== null && inertWorkers.has(thisArg) ) { return; }
                 untrackWorker(thisArg);
                 return Reflect.apply(target, thisArg, args);
             },
@@ -225,11 +265,14 @@ export function limitWorkers(
             const hiddenBlocked = terminateOnHidden &&
                 typeof document !== 'undefined' &&
                 document.hidden === true;
+            const totalBlocked = maxTotal > 0 && spawnedTotal >= maxTotal;
 
-            if ( hiddenBlocked || maxWorkers === 0 ) {
+            if ( hiddenBlocked || maxWorkers === 0 || totalBlocked ) {
                 safe.uboLog(logPrefix, hiddenBlocked
                     ? 'Dropped worker while document is hidden'
-                    : 'Dropped worker (maxWorkers=0)'
+                    : maxWorkers === 0
+                        ? 'Dropped worker (maxWorkers=0)'
+                        : `Dropped worker (maxTotal ${maxTotal} reached)`
                 );
                 if ( overflow === 'throw' ) {
                     throw createLimitError();
@@ -242,8 +285,9 @@ export function limitWorkers(
                     const oldest = active.entries().next();
                     if ( oldest.done === false ) {
                         const [ oldId, oldEntry ] = oldest.value;
+                        clearEntryTimer(oldEntry);
                         active.delete(oldId);
-                        const oldWorker = NativeWeakRef ? oldEntry.deref() : oldEntry;
+                        const oldWorker = NativeWeakRef ? oldEntry.ref.deref() : oldEntry.ref;
                         if ( oldWorker ) {
                             try {
                                 Reflect.apply(nativeTerminate, oldWorker, []);
@@ -266,7 +310,27 @@ export function limitWorkers(
                 args,
                 newTarget === proxiedWorker ? target : newTarget
             );
-            active.set(++nextId, NativeWeakRef ? new NativeWeakRef(worker) : worker);
+            const id = ++nextId;
+            spawnedTotal += 1;
+            const entry = {
+                ref: NativeWeakRef ? new NativeWeakRef(worker) : worker,
+                timer: undefined,
+            };
+            if ( maxLifetime > 0 ) {
+                entry.timer = self.setTimeout(( ) => {
+                    const current = active.get(id);
+                    if ( current === undefined ) { return; }
+                    active.delete(id);
+                    const liveWorker = NativeWeakRef ? current.ref.deref() : current.ref;
+                    if ( liveWorker === undefined ) { return; }
+                    try {
+                        Reflect.apply(nativeTerminate, liveWorker, []);
+                        safe.uboLog(logPrefix, `Terminated worker after ${maxLifetime}ms`);
+                    } catch {
+                    }
+                }, maxLifetime);
+            }
+            active.set(id, entry);
             safe.uboLog(logPrefix, `Allowed worker (${active.size}/${maxWorkers})`);
             return worker;
         },

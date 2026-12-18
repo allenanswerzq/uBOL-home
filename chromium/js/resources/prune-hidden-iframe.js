@@ -41,8 +41,10 @@ import { safeSelf } from './safe-self.js';
  * - `action`: `'blank'` (default, sets `src` to `'about:blank'` and clears
  *   `srcdoc` to tear down the subframe without breaking cached DOM references)
  *   or `'remove'` (removes the iframe, or `closest(container)` if provided).
- * - `container`: CSS selector of an ancestor element to remove when `action`
- *   is `'remove'`.
+ *   When pruning a visible `duplicate` under `action: 'blank'`, the iframe
+ *   (or its `closest(container)`) is also hidden with `display: none`.
+ * - `container`: CSS selector of an ancestor element to remove (under
+ *   `action: 'remove'`) or hide on duplicate pruning (under `action: 'blank'`).
  * - `selector`: CSS selector narrowing candidate iframe elements (default
  *   `'iframe'`).
  * - `minSize`: minimum width and height in CSS pixels for an iframe to count
@@ -163,6 +165,17 @@ export function pruneHiddenIframe(
         pending.delete(iframe);
     };
 
+    const resolveTarget = iframe => {
+        if ( containerSelector !== '' ) {
+            try {
+                const ancestor = iframe.closest(containerSelector);
+                if ( ancestor ) { return ancestor; }
+            } catch {
+            }
+        }
+        return iframe;
+    };
+
     const pruneNow = (iframe, reason) => {
         cancelPending(iframe);
         tracked.delete(iframe);
@@ -171,15 +184,7 @@ export function pruneHiddenIframe(
         }
         const url = getCandidateUrl(iframe);
         if ( action === 'remove' ) {
-            let target = iframe;
-            if ( containerSelector !== '' ) {
-                try {
-                    const ancestor = iframe.closest(containerSelector);
-                    if ( ancestor ) { target = ancestor; }
-                } catch {
-                }
-            }
-            target.remove();
+            resolveTarget(iframe).remove();
             safe.uboLog(logPrefix, `Removed (${reason}): ${url}`);
             return;
         }
@@ -187,6 +192,12 @@ export function pruneHiddenIframe(
             iframe.removeAttribute('srcdoc');
         }
         iframe.src = 'about:blank';
+        if ( reason === 'duplicate' ) {
+            const target = resolveTarget(iframe);
+            if ( target && target.style ) {
+                target.style.display = 'none';
+            }
+        }
         safe.uboLog(logPrefix, `Blanked (${reason}): ${url}`);
     };
 
